@@ -68,9 +68,9 @@ jobs:
   test_artifact:
     needs: resolve_container_images
     runs-on: ${{ matrix.host-machine.instance }}
-    container:
-      image: ${{ matrix.container-image }}
-      options: --user root --device=/dev/kfd --device=/dev/dri --ipc=host --shm-size 16G --group-add video --cap-add=SYS_PTRACE --security-opt seccomp=unconfined
+    container: >-
+      ${{ matrix.host-machine.instance != 'linux.rocm.gpu.ecosystem.mi350.1' &&
+          fromJSON(format('{{"image":"{0}","options":"--user root --device=/dev/kfd --device=/dev/dri --ipc=host --shm-size 16G --group-add video --cap-add=SYS_PTRACE --security-opt seccomp=unconfined"}}', matrix.container-image)) || '' }}
     defaults:
       run:
         shell: bash
@@ -86,6 +86,25 @@ jobs:
       matrix: ${{ fromJson(needs.resolve_container_images.outputs.matrix) }}
 
     steps:
+    - name: Check out the GPU container launcher
+      if: matrix.host-machine.instance == 'linux.rocm.gpu.ecosystem.mi350.1'
+      uses: actions/checkout@v6
+      with:
+        ref: ${{ github.workflow_sha }}
+        sparse-checkout: .github/scripts/spx-gpu-container
+        sparse-checkout-cone-mode: false
+        persist-credentials: false
+
+    - name: Start container with the runner's assigned GPU
+      if: matrix.host-machine.instance == 'linux.rocm.gpu.ecosystem.mi350.1'
+      env:
+        ROCM_TEST_IMAGE: ${{ matrix.container-image }}
+      run: |
+        install -m 0755 .github/scripts/spx-gpu-container "$RUNNER_TEMP/spx-gpu-container"
+        "$RUNNER_TEMP/spx-gpu-container" start "$ROCM_TEST_IMAGE" \
+          --ipc=host --shm-size 16G --group-add video \
+          --cap-add=SYS_PTRACE --security-opt seccomp=unconfined
+
     - name: Setup Build Container
       run: |
         apt update -y
@@ -106,6 +125,9 @@ jobs:
 
         # Merge key-value pairs into GITHUB_ENV
         echo "$ENV_JSON" | jq -r 'to_entries | .[] | "\(.key)=\(.value)"' >> $GITHUB_ENV
+        if [[ -s $RUNNER_TEMP/spx-gpu/container-id ]]; then
+          jq -r 'keys[]' <<< "$ENV_JSON" > "$RUNNER_TEMP/spx-gpu/workflow-env"
+        fi
 
         unset ENV_JSON
 
@@ -193,3 +215,11 @@ jobs:
         name: fbgemm_gpu_traces_${{ matrix.host-machine.arch }}_${{ matrix.compiler }}_py${{ matrix.python-version }}_rocm${{ matrix.rocm-version }}.zip
         path: fbgemm_gpu/bench/*.json
         if-no-files-found: error
+
+    - name: Stop the isolated GPU container
+      if: always() && matrix.host-machine.instance == 'linux.rocm.gpu.ecosystem.mi350.1'
+      shell: /bin/bash -e {0}
+      run: |
+        if [[ -x $RUNNER_TEMP/spx-gpu-container ]]; then
+          "$RUNNER_TEMP/spx-gpu-container" stop
+        fi

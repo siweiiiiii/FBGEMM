@@ -1,0 +1,88 @@
+#!/bin/bash
+# Start the job image from the runner, where the device plugin's assignment
+# is available. GitHub run steps then execute in that same container.
+set -euo pipefail
+
+if [[ ${0##*/} == bash ]]; then
+    # GitHub run and composite steps use a generated script in RUNNER_TEMP.
+    # Other Bash invocations still run on the host.
+    script=${!#}
+    if [[ $# == 0 || -z ${RUNNER_TEMP:-} || ${script%/*} != "$RUNNER_TEMP" || $script != *.sh ]]; then
+        exec /bin/bash "$@"
+    fi
+fi
+
+state="${RUNNER_TEMP:?}/spx-gpu"
+work_root=${RUNNER_TEMP%/*}
+cid_file="$state/container-id"
+
+if [[ ${0##*/} == bash ]]; then
+    step_env=(CI CONDA LD_LIBRARY_PATH PYTHONPATH ROCM_PATH)
+    if [[ -f $state/workflow-env ]]; then
+        mapfile -t extra_env < "$state/workflow-env"
+        step_env+=("${extra_env[@]}")
+    fi
+    while IFS= read -r name; do
+        case "$name" in
+            GITHUB_*|RUNNER_ARCH|RUNNER_ENVIRONMENT|RUNNER_NAME|RUNNER_OS|RUNNER_TEMP|RUNNER_TOOL_CACHE|BUILD_*|FBGEMM_TEST_SLL|PRELUDE)
+                step_env+=("$name") ;;
+        esac
+    done < <(compgen -e)
+
+    env_args=()
+    for name in "${step_env[@]}"; do
+        if [[ $name =~ ^[A-Za-z_][A-Za-z0-9_]*$ && -v $name ]]; then
+            env_args+=(--env "$name")
+        fi
+    done
+    step_path=()
+    IFS=: read -r -a path_entries <<< "$PATH"
+    for path in "${path_entries[@]}"; do
+        if [[ $path != "$state/bin" && ( $path == "$work_root/"* || $path == /root/* ) ]]; then
+            step_path+=("$path")
+        fi
+    done
+    container_path=$(IFS=:; echo "${step_path[*]}")
+    container_id=$(<"$cid_file")
+    exec docker exec --workdir "$PWD" "${env_args[@]}" --env "SPX_STEP_PATH=$container_path" \
+        "$container_id" /bin/bash -c 'export PATH="${SPX_STEP_PATH:+$SPX_STEP_PATH:}$PATH"; exec /bin/bash "$@"' bash "$@"
+fi
+
+case "${1:-}" in
+    start)
+        image=${2:?}
+        shift 2
+        if [[ $image == -* ]] ||
+            ! read -r group_flag render_group device_flag render_device extra < /etc/podinfo/gha-render-devices ||
+            [[ $group_flag != --group-add || ! $render_group =~ ^[0-9]+$ || $device_flag != --device ||
+                ! $render_device =~ ^/dev/dri/renderD[0-9]+$ || -n $extra || ! -c $render_device || ! -c /dev/kfd ]]; then
+            echo "The single-GPU runner must expose /dev/kfd and exactly one assigned render device" >&2
+            exit 1
+        fi
+        [[ $GITHUB_WORKSPACE == "$work_root/"* ]]
+        mkdir -p -- "$state/bin" "$state/home"
+        ln -s -- "$(realpath "$0")" "$state/bin/bash"
+        docker run --detach --rm --cidfile "$cid_file" --user root \
+            --device /dev/kfd --device "$render_device" --group-add "$render_group" "$@" \
+            --mount "type=bind,source=$work_root,target=$work_root" \
+            --mount "type=bind,source=$state/home,target=/root" \
+            --workdir "$GITHUB_WORKSPACE" --entrypoint /usr/bin/tail "$image" -f /dev/null
+        # Check the actual job container before it runs any workflow steps.
+        docker exec "$(<"$cid_file")" /bin/bash -c '
+            shopt -s nullglob
+            devices=(/dev/dri/renderD*)
+            if [[ ! -c /dev/kfd || ${#devices[@]} != 1 || ${devices[0]-} != "$1" ]]; then
+                echo "Expected only the assigned GPU render device inside the job container" >&2
+                exit 1
+            fi
+            printf "Assigned GPU device: %s\n" "$1"
+        ' bash "$render_device"
+        printf '%s\n' "$state/bin" >> "$GITHUB_PATH"
+        ;;
+    stop)
+        if [[ -s $cid_file ]]; then
+            docker rm -f "$(<"$cid_file")"
+        fi
+        ;;
+    *) exit 2 ;;
+esac
